@@ -63,19 +63,19 @@
 
 普通录音 App 在智能手表上开后台，因为死抓着 `WakeLock` 和麦克风，往往 5~7 小时就掉完电。本项目采用了 **5 重嵌入式级省电策略**：
 
-1. **四级梯度退避状态机（真休眠释放 `WakeLock`）**
+1. **四级梯度退避状态机（硬件 RTC 闹钟防 Doze 冻结 + 真休眠释放 `WakeLock`）**
    * 每次唤醒只开麦听 **1.5 秒**（参考语言学论文 *Stivers et al., 2009 PNAS* & *Heldner & Edlund, 2010*：人类正常对话换人停顿仅 0.2~0.5 秒，1.5 秒窗口既极省电又不会在对话间隙扑空）；
-   * 休眠间隙**彻底关闭麦克风并释放 `WakeLock`**，由 `AlarmManager.setExactAndAllowWhileIdle()` 精准拉起：
+   * 休眠间隙**彻底关闭麦克风并释放 `WakeLock`**，由硬件 RTC 级 **`AlarmManager.setAlarmClock()`** 精准拉起（绕过 Android 9 分钟 Doze 限流与双芯深睡冻结）：
      * `L1 · 10 秒档` → 连续 **12 次**（2 分钟）无人声 → 降级 `L2`
      * `L2 · 30 秒档` → 连续 **4 次**（2 分钟）无人声 → 降级 `L3`
      * `L3 · 1 分钟档` → 连续 **5 次**（5 分钟）无人声 → 降级 `L4`
      * `L4 · 5 分钟谷底` → 保持 5 分钟一次超低频嗅探
-   * **任意档位检测到人声**：立刻进入录音；录音结束立刻重置回 `L1 (10s)`。
+   * **精准提档**：只有真正保存有效录音才重置回 `L1 (10s)`；偶发咳嗽/翻书等极短误触被丢弃时**不打断退避**，继续顺利降至 5 分钟谷底。
 2. **双采样率 + 人声频段 FFT 过滤白噪音**
    * 嗅探期只用 **`8 kHz`** 采样（算力与数据量减半），通过纯 Java Radix-2 FFT 计算 **300Hz–3400Hz 人声核心频段能量比 + 频谱平坦度 + 过零率 + 动态底噪**，有效屏蔽空调、风扇、车流白噪音；
    * 触发录音后自动切换 **`16 kHz` 硬件 AAC 编码**（24kbps，1 小时仅约 10 MB）。
-3. **零功耗硬件体动瞬间提档 & 充电锁高敏**
-   * 处于 `L2~L4` 深度退避时，挂载微安级硬件传感器 `Significant_motion`：一旦起身走动，自动瞬间提回 `10 秒档` 进入警戒；
+3. **硬件计步器精准提档 & 充电锁高敏**
+   * 处于 `L2~L4` 深度退避时，使用硬件批处理计步器 `Step_Sensor`（`TYPE_STEP_COUNTER`）：只有检测到你**实际走动 ≥ 15 步**（起身离开座位）才瞬间提回 `10 秒档`；在图书馆/工位坐着敲键盘、写字、翻书、抬腕均不打断退避；
    * 充电时自动锁定 `10 秒档` 不降频；
    * 极短误触自动过滤：录音结束时若有效人声累计不足 2.5 秒自动丢弃，不污染仓库。
 4. **仅睡眠态暂停**
@@ -90,14 +90,15 @@
 
 ### 第一步：手表端安装「声记」APK
 
-1. 前往本仓库 **[Releases 页面](https://github.com/zazenyan/wear-all-day-ai-recorder/releases/latest)** 下载通用安装包 `watch-memo-v0.2.apk`（也可按下方说明自行编译）。
+1. 前往本仓库 **[Releases 页面](https://github.com/zazenyan/wear-all-day-ai-recorder/releases/latest)** 下载通用安装包 `watch-memo-v0.2.1.apk`（也可按下方说明自行编译）。
 2. 手表开启开发者选项与 USB / 无线 ADB 调试后，在电脑执行：
    ```bash
    # 安装 APK
-   adb install -r watch-memo-v0.2.apk
+   adb install -r watch-memo-v0.2.1.apk
 
-   # 授予麦克风权限 & 加入电池优化白名单（防止系统杀后台）
+   # 授予麦克风与计步器权限 & 加入电池优化白名单（防止系统杀后台）
    adb shell pm grant com.watchmemo.recorder android.permission.RECORD_AUDIO
+   adb shell pm grant com.watchmemo.recorder android.permission.ACTIVITY_RECOGNITION
    adb shell dumpsys deviceidle whitelist +com.watchmemo.recorder
 
    # 打开手表 App（可选预填 Mac 局域网 IP 作为 mDNS 之外的兜底地址）
@@ -137,7 +138,7 @@ bash mac-hub/install.sh
 
 ```bash
 bash build.sh
-# 生成产物：build/apk/watch-memo-v0.2.apk
+# 生成产物：build/apk/watch-memo-v0.2.1.apk
 ```
 
 ---

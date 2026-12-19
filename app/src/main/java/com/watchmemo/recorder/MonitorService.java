@@ -14,8 +14,6 @@ import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
-import android.hardware.TriggerEvent;
-import android.hardware.TriggerEventListener;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
@@ -37,13 +35,14 @@ import java.util.Calendar;
 import java.util.Locale;
 
 /**
- * Low-power all-day voice monitoring service (v0.2):
+ * Low-power all-day voice monitoring service (v0.2.1):
  *  - Four-level adaptive backoff ladder (10s -> 30s -> 1m -> 5m) with true WakeLock release between sniffs
- *  - 8kHz 1.5s voice-band FFT sniff (300-3400Hz) to reject white noise / AC / fan hum
+ *  - 8kHz 1.5s voice-band FFT sniff (300-3400Hz) to reject white noise / typing / page flips
  *  - 16kHz hardware AAC .mp4 recording: min 10s, returns to L1 (10s) after 10s continuous silence; discards <2.5s speech
- *  - Zero-power Significant Motion instant boost back to L1; charging locks at L1
- *  - Runs while worn, off-body, and charging; pauses ONLY during detected nighttime sleep
- *  - 0-IPC when screen is off; tracks exact system battery % drain; Wi-Fi-only auto-sync to Mac + 10-day reminder
+ *  - Discarded short false alarms do NOT reset backoff tier (so quiet rooms reliably descend to 5m valley)
+ *  - Hardware Step Counter boost: ONLY boosts L2/L3/L4 back to L1 when user actually walks >= 15 steps (leaves seat)
+ *  - Runs while worn, off-body, and charging (charging locks L1); pauses ONLY during detected nighttime sleep
+ *  - 0-IPC when screen is off; exact system battery % drain tracking; Wi-Fi-only auto-sync to Mac + 10-day reminder
  */
 public class MonitorService extends Service {
 
@@ -70,20 +69,22 @@ public class MonitorService extends Service {
 
     // Sniff & record constants
     private static final int SNIFF_RATE = 8000;
-    private static final int SNIFF_FRAME_MS = 32; // 256 samples at 8kHz (exact power-of-2 for FFT)
-    private static final int SNIFF_FRAME_SAMPLES = 256;
+    private static final int SNIFF_FRAME_SAMPLES = 256; // 32ms at 8kHz
     private static final int SNIFF_WARMUP_FRAMES = 7;   // ~224ms hardware warm-up discard
     private static final int SNIFF_ACTIVE_FRAMES = 47;  // ~1.50s effective sniff window
+    private static final int SNIFF_TRIGGER_FRAMES = 7;  // ~224ms sustained voice band
 
     private static final int REC_RATE = Mp4AudioWriter.SAMPLE_RATE; // 16000 Hz
-    private static final int REC_FRAME_SAMPLES = 512; // 32ms at 16kHz (exact power-of-2 for FFT)
+    private static final int REC_FRAME_SAMPLES = 512; // 32ms at 16kHz
     private static final int REC_FRAME_BYTES = REC_FRAME_SAMPLES * 2;
     private static final long MIN_RECORD_MS = 10_000L;
     private static final long SILENCE_STOP_MS = 10_000L;
     private static final long MIN_SPEECH_KEEP_MS = 2_500L;
     private static final long MAX_SEGMENT_MS = 30L * 60L * 1000L;
 
-    // Sleep pause heuristics (night window 23:30 - 07:30 + 30 min still + dark)
+    // Walking boost: only boost back to 10s when user actually walks >= 15 steps away from seat
+    private static final int WALK_BOOST_STEPS = 15;
+    // Sleep pause heuristics (night window 23:30 - 07:30 + 30 min no walking/screen + dark)
     private static final long STILL_FOR_SLEEP_MS = 30L * 60L * 1000L;
     private static final float DARK_LUX_THRESHOLD = 6.0f;
 
@@ -105,10 +106,14 @@ public class MonitorService extends Service {
     private PowerManager powerManager;
     private PowerManager.WakeLock activeWakeLock;
     private SensorManager sensorManager;
-    private Sensor sigMotionSensor;
+    private Sensor stepCounterSensor;
     private Sensor lightSensor;
+    private boolean stepListenerRegistered = false;
+    private float baselineSteps = -1f;
+    private float latestSteps = -1f;
+
     private volatile float lastAmbientLux = 100f;
-    private volatile long lastMotionOrScreenMs = 0L;
+    private volatile long lastWalkOrScreenMs = 0L;
     private volatile boolean stopRequested = false;
     private volatile boolean workerBusy = false;
     private Thread workerThread;
@@ -123,7 +128,7 @@ public class MonitorService extends Service {
             if (Intent.ACTION_BATTERY_CHANGED.equals(act)) {
                 handleBatteryUpdate(intent);
             } else if (Intent.ACTION_SCREEN_ON.equals(act)) {
-                lastMotionOrScreenMs = System.currentTimeMillis();
+                lastWalkOrScreenMs = System.currentTimeMillis();
                 if (isRunning && state == STATE_SLEEP_PAUSED) {
                     Log.i(TAG, "Screen on woke up from sleep pause");
                     boostToTier1AndWake("亮屏恢复监听");
@@ -132,21 +137,33 @@ public class MonitorService extends Service {
         }
     };
 
-    private final TriggerEventListener sigMotionListener = new TriggerEventListener() {
+    private final SensorEventListener stepListener = new SensorEventListener() {
         @Override
-        public void onTrigger(TriggerEvent event) {
-            lastMotionOrScreenMs = System.currentTimeMillis();
-            if (!isRunning) return;
-            if (state == STATE_SLEEP_PAUSED) {
-                Log.i(TAG, "Significant motion woke service from sleep pause");
-                boostToTier1AndWake("体动恢复监听");
-            } else if (state == STATE_LISTENING && currentTierIndex > 0) {
-                Log.i(TAG, "Significant motion boosted tier " + currentTierIndex + " -> L1 (10s)");
-                boostToTier1AndWake("体动提档→10s");
-            } else {
-                armSignificantMotionTrigger();
+        public void onSensorChanged(SensorEvent event) {
+            if (event.values == null || event.values.length == 0) return;
+            float steps = event.values[0];
+            latestSteps = steps;
+            if (baselineSteps < 0f) {
+                baselineSteps = steps;
+                return;
+            }
+            float delta = steps - baselineSteps;
+            if (delta >= WALK_BOOST_STEPS) {
+                baselineSteps = steps;
+                lastWalkOrScreenMs = System.currentTimeMillis();
+                if (!isRunning) return;
+                if (state == STATE_SLEEP_PAUSED) {
+                    Log.i(TAG, "Walking (" + (int) delta + " steps) woke service from sleep pause");
+                    boostToTier1AndWake("走动恢复监听");
+                } else if (state == STATE_LISTENING && currentTierIndex > 0) {
+                    Log.i(TAG, "Walking (" + (int) delta + " steps) boosted tier " + currentTierIndex + " -> L1");
+                    boostToTier1AndWake("走动提档→10s");
+                }
             }
         }
+
+        @Override
+        public void onAccuracyChanged(Sensor sensor, int accuracy) {}
     };
 
     private final SensorEventListener lightListener = new SensorEventListener() {
@@ -172,7 +189,7 @@ public class MonitorService extends Service {
         powerManager = (PowerManager) getSystemService(Context.POWER_SERVICE);
         sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
         if (sensorManager != null) {
-            sigMotionSensor = sensorManager.getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION);
+            stepCounterSensor = sensorManager.getDefaultSensor(Sensor.TYPE_STEP_COUNTER);
             lightSensor = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT);
         }
         connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -222,9 +239,11 @@ public class MonitorService extends Service {
         currentRecordSec = 0;
         currentAudioLevel = 0;
         monitorStartMs = System.currentTimeMillis();
-        lastMotionOrScreenMs = monitorStartMs;
+        lastWalkOrScreenMs = monitorStartMs;
         cumulativeBatteryDrainPct = 0;
         lastBatteryPct = readCurrentBatteryPct();
+        baselineSteps = -1f;
+        latestSteps = -1f;
         lastStatusNote = "监听已启动 · 10s档";
 
         IntentFilter filter = new IntentFilter();
@@ -237,24 +256,18 @@ public class MonitorService extends Service {
         MacAutoSyncManager.syncPendingAsync(this, null);
 
         notifyUiIfInteractive();
-        // Run first sniff immediately so user sees instant responsiveness
         triggerSniffCycle();
     }
 
     private void stopMonitoring() {
         stopRequested = true;
         cancelScheduledAlarm();
+        unregisterStepBoostListener();
         try {
             unregisterReceiver(systemReceiver);
         } catch (Exception ignored) {
         }
         unregisterWifiCallback();
-        if (sensorManager != null && sigMotionSensor != null) {
-            try {
-                sensorManager.cancelTriggerSensor(sigMotionListener, sigMotionSensor);
-            } catch (Exception ignored) {
-            }
-        }
         if (workerThread != null) {
             try {
                 workerThread.join(1500);
@@ -272,6 +285,7 @@ public class MonitorService extends Service {
     }
 
     private void boostToTier1AndWake(String note) {
+        unregisterStepBoostListener();
         currentTierIndex = 0;
         quietCountInTier = 0;
         lastStatusNote = note;
@@ -290,40 +304,41 @@ public class MonitorService extends Service {
             try {
                 MacAutoSyncManager.checkTenDayOverdueReminder(this);
 
-                // Check nighttime sleep pause condition
                 if (shouldEnterSleepPause()) {
                     state = STATE_SLEEP_PAUSED;
                     lastStatusNote = "夜间睡眠已暂停";
-                    armSignificantMotionTrigger();
+                    registerStepBoostListener();
                     scheduleNextAlarm(computeSecondsUntilMorningWake());
                     notifyUiIfInteractive();
                     return;
                 }
 
-                // Sample 1.5s at 8kHz to detect human speech band
                 state = STATE_SNIFFING;
                 notifyUiIfInteractive();
                 boolean speechDetected = runOneSniff8kHz();
 
                 if (stopRequested) return;
 
+                boolean savedRealClip = false;
                 if (speechDetected) {
-                    // Immediately enter 16kHz MP4 recording mode
-                    runRecordingSession16kHz();
+                    savedRealClip = runRecordingSession16kHz();
                     if (stopRequested) return;
+                }
 
-                    // After recording finishes -> always reset to L1 (10s)
+                if (savedRealClip) {
+                    // ONLY a genuinely saved recording resets backoff back to L1 (10s)
+                    unregisterStepBoostListener();
                     currentTierIndex = 0;
                     quietCountInTier = 0;
                     state = STATE_LISTENING;
                     notifyUiIfInteractive();
 
-                    // Attempt Wi-Fi-only auto-sync after saving a new clip
                     MacAutoSyncManager.syncPendingAsync(this, null);
                     scheduleNextAlarm(TIER_INTERVAL_SEC[0]);
                 } else {
-                    // Quiet sniff -> advance backoff ladder (unless charging, which locks at L1)
+                    // Quiet sniff OR discarded short false alarm -> keep descending backoff ladder
                     if (isChargingNow) {
+                        unregisterStepBoostListener();
                         currentTierIndex = 0;
                         quietCountInTier = 0;
                         lastStatusNote = "充电中 · 锁定10s档";
@@ -335,13 +350,15 @@ public class MonitorService extends Service {
                             quietCountInTier = 0;
                             Log.i(TAG, "Backoff descended to tier " + TIER_LABELS[currentTierIndex]);
                         }
-                        lastStatusNote = "安静(" + quietCountInTier + ") · " + TIER_LABELS[currentTierIndex];
+                        if (!speechDetected) {
+                            lastStatusNote = "安静 · " + getTierProgressLabel();
+                        }
                     }
 
                     state = STATE_LISTENING;
                     currentAudioLevel = 0;
                     if (currentTierIndex > 0) {
-                        armSignificantMotionTrigger();
+                        registerStepBoostListener();
                     }
                     notifyUiIfInteractive();
                     scheduleNextAlarm(TIER_INTERVAL_SEC[currentTierIndex]);
@@ -350,21 +367,16 @@ public class MonitorService extends Service {
                 Log.e(TAG, "Cycle error", e);
                 if (isRunning && !stopRequested) {
                     state = STATE_LISTENING;
-                    scheduleNextAlarm(TIER_INTERVAL_SEC[0]);
+                    scheduleNextAlarm(TIER_INTERVAL_SEC[currentTierIndex]);
                 }
             } finally {
                 workerBusy = false;
-                // TRUE sleep: release WakeLock between alarms!
                 releaseActiveWakeLock();
             }
         }, "WatchMemoWorker");
         workerThread.start();
     }
 
-    /**
-     * Opens 8kHz mic for ~1.7s (drops first 0.22s warm-up, evaluates 1.5s with FFT voice-band VAD).
-     * Early-exits into recording the instant sustained human speech (>= 5 frames ~ 160ms) is confirmed.
-     */
     private boolean runOneSniff8kHz() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
         int minBuf = AudioRecord.getMinBufferSize(
@@ -388,7 +400,6 @@ public class MonitorService extends Service {
                 int read = recorder.read(pcm, 0, SNIFF_FRAME_SAMPLES);
                 if (read <= 0) continue;
                 if (f < SNIFF_WARMUP_FRAMES) {
-                    // Warm-up frames: calibrate ambient noise floor only
                     vad.isHumanVoice(pcm, read);
                     continue;
                 }
@@ -396,7 +407,7 @@ public class MonitorService extends Service {
                 currentAudioLevel = vad.getLastLevel();
                 if (isVoice) {
                     voiceFrames++;
-                    if (voiceFrames >= 5) { // ~160ms human voice detected -> immediate trigger
+                    if (voiceFrames >= SNIFF_TRIGGER_FRAMES) {
                         return true;
                     }
                 }
@@ -417,13 +428,8 @@ public class MonitorService extends Service {
         }
     }
 
-    /**
-     * Records 16kHz mono AAC .mp4:
-     *  - Minimum 10 seconds recording
-     *  - After 10 seconds, stops if continuous silence >= 10 seconds (or segment >= 30 min)
-     *  - Discards clip if total human speech < 2.5 seconds (short false alarm filter)
-     */
-    private void runRecordingSession16kHz() {
+    /** Returns true if a real clip (>= 2.5s speech) was saved; false if discarded as short noise. */
+    private boolean runRecordingSession16kHz() {
         acquireActiveWakeLock(MAX_SEGMENT_MS + 60_000L);
         Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
 
@@ -434,7 +440,7 @@ public class MonitorService extends Service {
         AudioRecord recorder = createAudioRecord(REC_RATE, bufSize);
         if (recorder == null) {
             lastStatusNote = "录音启动失败";
-            return;
+            return false;
         }
 
         long startMs = System.currentTimeMillis();
@@ -446,8 +452,7 @@ public class MonitorService extends Service {
         byte[] pcmBytes = new byte[REC_FRAME_BYTES];
         ByteBuffer leBuf = ByteBuffer.wrap(pcmBytes).order(ByteOrder.LITTLE_ENDIAN);
 
-        // Count the triggering speech (~200ms) already heard during sniff
-        long speechAccumMs = 200L;
+        long speechAccumMs = 220L;
         long silenceAccumMs = 0L;
         long lastUiMs = 0L;
 
@@ -522,10 +527,12 @@ public class MonitorService extends Service {
             File saved = StorageHelper.finalizeFile(tempFile, startMs, totalSec);
             lastStatusNote = "已存 " + totalSec + "s · 待同步";
             Log.i(TAG, "Saved MP4: " + (saved != null ? saved.getName() : "null") + " speechMs=" + speechAccumMs);
+            return true;
         } else {
             if (tempFile.exists()) tempFile.delete();
-            lastStatusNote = "极短误触已忽略";
-            Log.i(TAG, "Discarded short clip: totalSec=" + totalSec + " speechMs=" + speechAccumMs);
+            lastStatusNote = "杂音已忽略(" + getCurrentTierLabel() + ")";
+            Log.i(TAG, "Discarded short clip (keeping tier): totalSec=" + totalSec + " speechMs=" + speechAccumMs);
+            return false;
         }
     }
 
@@ -564,10 +571,9 @@ public class MonitorService extends Service {
         boolean inNightWindow = (mins >= 23 * 60 + 30) || (mins < 7 * 60 + 30);
         if (!inNightWindow) return false;
 
-        long stillDuration = System.currentTimeMillis() - lastMotionOrScreenMs;
+        long stillDuration = System.currentTimeMillis() - lastWalkOrScreenMs;
         if (stillDuration < STILL_FOR_SLEEP_MS) return false;
 
-        // Briefly sample ambient light sensor to confirm dark room
         float lux = sampleAmbientLuxOnce();
         return lux <= DARK_LUX_THRESHOLD;
     }
@@ -597,21 +603,41 @@ public class MonitorService extends Service {
         return (int) Math.max(60, Math.min(diffSec, 8 * 3600));
     }
 
-    private void armSignificantMotionTrigger() {
-        if (sensorManager != null && sigMotionSensor != null) {
-            try {
-                sensorManager.requestTriggerSensor(sigMotionListener, sigMotionSensor);
-            } catch (Exception ignored) {
-            }
+    /** Uses hardware-batched Step Counter (0 triggers when sitting/typing/moving wrist). */
+    private void registerStepBoostListener() {
+        if (stepListenerRegistered || sensorManager == null || stepCounterSensor == null) return;
+        try {
+            baselineSteps = latestSteps; // reset baseline for this backoff period
+            // 10-second hardware FIFO batching on sensor hub -> near-zero power
+            boolean ok = sensorManager.registerListener(
+                    stepListener, stepCounterSensor, SensorManager.SENSOR_DELAY_NORMAL, 10_000_000);
+            stepListenerRegistered = ok;
+        } catch (SecurityException se) {
+            Log.w(TAG, "No ACTIVITY_RECOGNITION permission for step boost");
+        } catch (Exception e) {
+            Log.w(TAG, "Step counter register failed", e);
         }
+    }
+
+    private void unregisterStepBoostListener() {
+        if (!stepListenerRegistered || sensorManager == null) return;
+        try {
+            sensorManager.unregisterListener(stepListener);
+        } catch (Exception ignored) {
+        }
+        stepListenerRegistered = false;
     }
 
     private void scheduleNextAlarm(int delaySeconds) {
         if (!isRunning || stopRequested) return;
         AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
         if (am == null) return;
-        long triggerAt = SystemClock.elapsedRealtime() + delaySeconds * 1000L;
-        am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, buildAlarmPendingIntent());
+        // Use hardware RTC AlarmClock so neither Android 9-min Doze throttle nor OPPO UDDE sleep blocks wakeups
+        long triggerWallMs = System.currentTimeMillis() + delaySeconds * 1000L;
+        PendingIntent showPi = PendingIntent.getActivity(
+                this, 102, new Intent(this, MainActivity.class), PendingIntent.FLAG_UPDATE_CURRENT);
+        AlarmManager.AlarmClockInfo info = new AlarmManager.AlarmClockInfo(triggerWallMs, showPi);
+        am.setAlarmClock(info, buildAlarmPendingIntent());
     }
 
     private void cancelScheduledAlarm() {
@@ -663,7 +689,6 @@ public class MonitorService extends Service {
             lastBatteryPct = pct;
         }
 
-        // Plugging into charger locks at L1 (10s) immediately
         if (charging && !wasCharging && isRunning && state == STATE_LISTENING && currentTierIndex > 0) {
             boostToTier1AndWake("充电中 · 锁定10s档");
         }
@@ -698,6 +723,14 @@ public class MonitorService extends Service {
         return TIER_LABELS[idx];
     }
 
+    public static String getTierProgressLabel() {
+        int idx = Math.max(0, Math.min(currentTierIndex, TIER_LABELS.length - 1));
+        if (idx >= TIER_LABELS.length - 1) {
+            return TIER_LABELS[idx] + "(谷底)";
+        }
+        return TIER_LABELS[idx] + " (" + quietCountInTier + "/" + TIER_QUIET_LIMIT[idx] + ")";
+    }
+
     private void registerWifiAutoSyncCallback() {
         if (connectivityManager == null) return;
         try {
@@ -727,7 +760,6 @@ public class MonitorService extends Service {
         }
     }
 
-    /** Screen-off 0-IPC: skip UI broadcast when watch screen is off. */
     private void notifyUiIfInteractive() {
         if (powerManager != null && !powerManager.isInteractive()) {
             return;

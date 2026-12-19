@@ -169,7 +169,10 @@ public class MainActivity extends Activity {
             startService(stopIntent);
         } else {
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_RECORD_AUDIO);
+                requestPermissions(new String[]{
+                        Manifest.permission.RECORD_AUDIO,
+                        Manifest.permission.ACTIVITY_RECOGNITION
+                }, REQ_RECORD_AUDIO);
                 return;
             }
             startMonitorService();
@@ -230,7 +233,7 @@ public class MainActivity extends Activity {
             circle.setStroke(dp(3), Color.parseColor("#818CF8"));
             levelBar.setVisibility(View.INVISIBLE);
         } else if (st == MonitorService.STATE_SNIFFING) {
-            statusText.setText("嗅探中 · " + MonitorService.getCurrentTierLabel());
+            statusText.setText("嗅探 · " + MonitorService.getTierProgressLabel());
             statusText.setTextColor(Color.parseColor("#2DD4BF"));
             powerBtn.setText("停止");
             circle.setColor(Color.parseColor("#0F766E"));
@@ -238,7 +241,7 @@ public class MainActivity extends Activity {
             levelBar.setVisibility(View.VISIBLE);
             levelBar.setProgress(MonitorService.currentAudioLevel);
         } else {
-            statusText.setText("休眠监听 · " + MonitorService.getCurrentTierLabel());
+            statusText.setText("监听 · " + MonitorService.getTierProgressLabel());
             statusText.setTextColor(Color.parseColor("#34D399"));
             powerBtn.setText("停止");
             circle.setColor(Color.parseColor("#065F46"));

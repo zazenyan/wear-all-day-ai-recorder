@@ -64,8 +64,8 @@ public class VoiceBandVad {
         double rms = Math.sqrt((double) sumSq / count);
         lastLevel = (int) Math.min(100, Math.max(0, (rms / 3500.0) * 100.0));
 
-        // Adaptive amplitude threshold
-        double threshold = Math.max(340.0, noiseFloor * 2.2);
+        // Adaptive amplitude threshold (480 floor filters quiet-room typing & page flips)
+        double threshold = Math.max(480.0, noiseFloor * 2.4);
         if (rms <= threshold) {
             updateNoiseFloor(rms);
             return false;

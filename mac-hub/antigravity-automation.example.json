@@ -1,0 +1,22 @@
+{
+  "builtin": "schedule",
+  "args": [
+    "CRON_TZ=Asia/Shanghai */5 * * * *",
+    "agentapi",
+    "new-conversation",
+    "--",
+    "检查智能手表同步到 Mac 的待处理录音队列，并把每条新录音转写、总结为独立的 Obsidian 笔记：\n1. 运行命令 `python3 /Users/YOUR_USERNAME/WatchVoiceMemo/bin/list_queue.py` 获取待处理列表。如果 `count` 为 0，直接回复“暂无新录音”并结束。\n2. 对列表中的每一条录音：\n   a) 使用 `read_file` 直接读取 `audio_for_agent` 路径对应的 `.mp3` 音频文件，精准听写全部语音内容（多人对话时区分说话人A/说话人B）。\n   b) 根据内容起一个简洁、具体的中文标题（4-14个字，不含非法文件名字符）。\n   c) 在 `/Users/YOUR_USERNAME/Library/Mobile Documents/iCloud~md~obsidian/Documents/日常录音/`（可改为你的 Obsidian 库路径）下单独新建一篇 Markdown 笔记，文件名格式为 `YYYY-MM-DD_HHMM_<简短中文标题>.md`。\n   d) 笔记包含 YAML Frontmatter、一句话总结、核心要点、待办事项（如有）以及完整转写记录，末尾附上原始 `.mp4` 备份路径。\n   e) 运行 `python3 /Users/YOUR_USERNAME/WatchVoiceMemo/bin/mark_done.py <stem> \"<笔记文件名>\" \"<30字以内总结>\"` 标记处理完成。"
+  ],
+  "restart_policy": "always",
+  "display_name": "手表日常录音转笔记",
+  "description": "每 5 分钟检查 ~/WatchVoiceMemo/queue/ 中的新手表录音，用 Antigravity 多模态直接听写并总结，每条录音单独新建一篇 Obsidian Markdown 笔记。",
+  "agent_permissions": {
+    "access_grants": [
+      "command(python3 /Users/YOUR_USERNAME/WatchVoiceMemo/bin/list_queue.py)",
+      "command(python3 /Users/YOUR_USERNAME/WatchVoiceMemo/bin/mark_done.py)",
+      "read_file(/Users/YOUR_USERNAME/WatchVoiceMemo)",
+      "read_file(/Users/YOUR_USERNAME/Library/Mobile Documents/iCloud~md~obsidian/Documents/日常录音)",
+      "write_file(/Users/YOUR_USERNAME/Library/Mobile Documents/iCloud~md~obsidian/Documents/日常录音)"
+    ]
+  }
+}

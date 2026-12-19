@@ -1,0 +1,9 @@
+build/
+debug.keystore
+.DS_Store
+*.iml
+.idea/
+*.mp4
+*.mp3
+*.wav
+bark_url.txt

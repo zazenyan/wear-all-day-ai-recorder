@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/icon.png" width="110" alt="非 Apple Watch 全天候低功耗录音与 AI 总结" />
+  <img src="docs/icon.png" width="110" alt="安卓vivo手表非Apple Watch全天候低功耗录音与 AI 总结" />
 </p>
 
 <h1 align="center">声记 · 非 Apple Watch 全天候低功耗录音 & AI 自动总结</h1>

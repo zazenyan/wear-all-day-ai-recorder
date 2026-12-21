@@ -22,7 +22,9 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.os.BatteryManager;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.os.Process;
 import android.os.SystemClock;
@@ -35,12 +37,14 @@ import java.util.Calendar;
 import java.util.Locale;
 
 /**
- * Low-power all-day voice monitoring service (v0.2.1):
+ * Low-power all-day voice monitoring service (v0.2.2):
  *  - Four-level adaptive backoff ladder (10s -> 30s -> 1m -> 5m) with true WakeLock release between sniffs
+ *  - Guaranteed single-exit AlarmClock scheduling + Handler self-healing watchdog (eliminates 0/12 stall bug)
+ *  - Persisted monitor_enabled state so process restarts never break the alarm chain
  *  - 8kHz 1.5s voice-band FFT sniff (300-3400Hz) to reject white noise / typing / page flips
  *  - 16kHz hardware AAC .mp4 recording: min 10s, returns to L1 (10s) after 10s continuous silence; discards <2.5s speech
- *  - Discarded short false alarms do NOT reset backoff tier (so quiet rooms reliably descend to 5m valley)
- *  - Hardware Step Counter boost: ONLY boosts L2/L3/L4 back to L1 when user actually walks >= 15 steps (leaves seat)
+ *  - Discarded short false alarms do NOT reset backoff tier
+ *  - Hardware Step Counter boost: ONLY boosts L2/L3/L4 back to L1 when user actually walks >= 15 steps
  *  - Runs while worn, off-body, and charging (charging locks L1); pauses ONLY during detected nighttime sleep
  *  - 0-IPC when screen is off; exact system battery % drain tracking; Wi-Fi-only auto-sync to Mac + 10-day reminder
  */
@@ -82,9 +86,7 @@ public class MonitorService extends Service {
     private static final long MIN_SPEECH_KEEP_MS = 2_500L;
     private static final long MAX_SEGMENT_MS = 30L * 60L * 1000L;
 
-    // Walking boost: only boost back to 10s when user actually walks >= 15 steps away from seat
     private static final int WALK_BOOST_STEPS = 15;
-    // Sleep pause heuristics (night window 23:30 - 07:30 + 30 min no walking/screen + dark)
     private static final long STILL_FOR_SLEEP_MS = 30L * 60L * 1000L;
     private static final float DARK_LUX_THRESHOLD = 6.0f;
 
@@ -116,7 +118,15 @@ public class MonitorService extends Service {
     private volatile long lastWalkOrScreenMs = 0L;
     private volatile boolean stopRequested = false;
     private volatile boolean workerBusy = false;
+    private volatile boolean pendingBoostToL1 = false;
     private Thread workerThread;
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final Runnable timerRunnable = () -> {
+        if (isRunning && !stopRequested && !workerBusy) {
+            triggerSniffCycle();
+        }
+    };
 
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback wifiCallback;
@@ -199,6 +209,7 @@ public class MonitorService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = (intent != null) ? intent.getAction() : null;
         if (ACTION_STOP.equals(action)) {
+            StorageHelper.setMonitorEnabled(this, false);
             stopMonitoring();
             stopSelf();
             return START_NOT_STICKY;
@@ -208,11 +219,25 @@ public class MonitorService extends Service {
             return isRunning ? START_STICKY : START_NOT_STICKY;
         }
         if (ACTION_ALARM_WAKE.equals(action)) {
-            if (isRunning) {
+            if (!isRunning) {
+                if (StorageHelper.isMonitorEnabled(this)) {
+                    Log.i(TAG, "Alarm wake recovered MonitorService after process restart");
+                    startMonitoring();
+                } else {
+                    stopSelf();
+                    return START_NOT_STICKY;
+                }
+            } else {
                 triggerSniffCycle();
             }
             return START_STICKY;
         }
+        // Explicit ACTION_START or OS START_STICKY restart (intent == null)
+        if (action == null && !StorageHelper.isMonitorEnabled(this)) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        StorageHelper.setMonitorEnabled(this, true);
         startMonitoring();
         return START_STICKY;
     }
@@ -225,6 +250,10 @@ public class MonitorService extends Service {
 
     private void startMonitoring() {
         if (isRunning) {
+            if (!workerBusy) {
+                // Ensure alarm chain is alive when user/OS re-enters startMonitoring
+                triggerSniffCycle();
+            }
             notifyUiIfInteractive();
             return;
         }
@@ -232,6 +261,7 @@ public class MonitorService extends Service {
         startForeground(NOTIFICATION_ID, buildNotification("全天候低功耗监听中"));
 
         stopRequested = false;
+        pendingBoostToL1 = false;
         isRunning = true;
         state = STATE_LISTENING;
         currentTierIndex = 0;
@@ -242,6 +272,7 @@ public class MonitorService extends Service {
         lastWalkOrScreenMs = monitorStartMs;
         cumulativeBatteryDrainPct = 0;
         lastBatteryPct = readCurrentBatteryPct();
+        isChargingNow = readIsChargingNow();
         baselineSteps = -1f;
         latestSteps = -1f;
         lastStatusNote = "监听已启动 · 10s档";
@@ -261,6 +292,7 @@ public class MonitorService extends Service {
 
     private void stopMonitoring() {
         stopRequested = true;
+        mainHandler.removeCallbacks(timerRunnable);
         cancelScheduledAlarm();
         unregisterStepBoostListener();
         try {
@@ -275,6 +307,7 @@ public class MonitorService extends Service {
             }
             workerThread = null;
         }
+        workerBusy = false;
         releaseActiveWakeLock();
         isRunning = false;
         state = STATE_STOPPED;
@@ -289,6 +322,12 @@ public class MonitorService extends Service {
         currentTierIndex = 0;
         quietCountInTier = 0;
         lastStatusNote = note;
+        if (workerBusy) {
+            // Never cancel alarm while worker is active; let worker's single-exit finally reschedule L1
+            pendingBoostToL1 = true;
+            return;
+        }
+        mainHandler.removeCallbacks(timerRunnable);
         cancelScheduledAlarm();
         state = STATE_LISTENING;
         notifyUiIfInteractive();
@@ -298,9 +337,11 @@ public class MonitorService extends Service {
     private void triggerSniffCycle() {
         if (!isRunning || stopRequested || workerBusy) return;
         workerBusy = true;
+        mainHandler.removeCallbacks(timerRunnable);
         acquireActiveWakeLock(60_000L);
 
         workerThread = new Thread(() -> {
+            int nextDelaySec = TIER_INTERVAL_SEC[0];
             try {
                 MacAutoSyncManager.checkTenDayOverdueReminder(this);
 
@@ -308,69 +349,77 @@ public class MonitorService extends Service {
                     state = STATE_SLEEP_PAUSED;
                     lastStatusNote = "夜间睡眠已暂停";
                     registerStepBoostListener();
-                    scheduleNextAlarm(computeSecondsUntilMorningWake());
+                    nextDelaySec = computeSecondsUntilMorningWake();
+                } else {
+                    state = STATE_SNIFFING;
                     notifyUiIfInteractive();
-                    return;
+                    boolean speechDetected = runOneSniff8kHz();
+
+                    if (!stopRequested) {
+                        boolean savedRealClip = false;
+                        if (speechDetected) {
+                            savedRealClip = runRecordingSession16kHz();
+                        }
+
+                        if (!stopRequested) {
+                            if (savedRealClip) {
+                                // Saved recording -> reset to L1 (10s) and trigger Wi-Fi sync
+                                unregisterStepBoostListener();
+                                currentTierIndex = 0;
+                                quietCountInTier = 0;
+                                state = STATE_LISTENING;
+                                nextDelaySec = TIER_INTERVAL_SEC[0];
+                                MacAutoSyncManager.syncPendingAsync(this, null);
+                            } else {
+                                // Quiet sniff OR discarded short false alarm -> descend backoff ladder
+                                if (isChargingNow) {
+                                    unregisterStepBoostListener();
+                                    currentTierIndex = 0;
+                                    quietCountInTier = 0;
+                                    lastStatusNote = "充电锁 · 10s档";
+                                } else {
+                                    quietCountInTier++;
+                                    if (currentTierIndex < TIER_INTERVAL_SEC.length - 1
+                                            && quietCountInTier >= TIER_QUIET_LIMIT[currentTierIndex]) {
+                                        currentTierIndex++;
+                                        quietCountInTier = 0;
+                                        Log.i(TAG, "Backoff descended to " + TIER_LABELS[currentTierIndex]);
+                                    }
+                                    if (!speechDetected) {
+                                        lastStatusNote = "安静 · " + getTierProgressLabel();
+                                    }
+                                }
+                                state = STATE_LISTENING;
+                                currentAudioLevel = 0;
+                                if (currentTierIndex > 0) {
+                                    registerStepBoostListener();
+                                }
+                                nextDelaySec = TIER_INTERVAL_SEC[currentTierIndex];
+                            }
+                        }
+                    }
                 }
 
-                state = STATE_SNIFFING;
-                notifyUiIfInteractive();
-                boolean speechDetected = runOneSniff8kHz();
-
-                if (stopRequested) return;
-
-                boolean savedRealClip = false;
-                if (speechDetected) {
-                    savedRealClip = runRecordingSession16kHz();
-                    if (stopRequested) return;
-                }
-
-                if (savedRealClip) {
-                    // ONLY a genuinely saved recording resets backoff back to L1 (10s)
+                if (pendingBoostToL1 && !stopRequested) {
+                    pendingBoostToL1 = false;
                     unregisterStepBoostListener();
                     currentTierIndex = 0;
                     quietCountInTier = 0;
                     state = STATE_LISTENING;
-                    notifyUiIfInteractive();
-
-                    MacAutoSyncManager.syncPendingAsync(this, null);
-                    scheduleNextAlarm(TIER_INTERVAL_SEC[0]);
-                } else {
-                    // Quiet sniff OR discarded short false alarm -> keep descending backoff ladder
-                    if (isChargingNow) {
-                        unregisterStepBoostListener();
-                        currentTierIndex = 0;
-                        quietCountInTier = 0;
-                        lastStatusNote = "充电中 · 锁定10s档";
-                    } else {
-                        quietCountInTier++;
-                        if (currentTierIndex < TIER_INTERVAL_SEC.length - 1
-                                && quietCountInTier >= TIER_QUIET_LIMIT[currentTierIndex]) {
-                            currentTierIndex++;
-                            quietCountInTier = 0;
-                            Log.i(TAG, "Backoff descended to tier " + TIER_LABELS[currentTierIndex]);
-                        }
-                        if (!speechDetected) {
-                            lastStatusNote = "安静 · " + getTierProgressLabel();
-                        }
-                    }
-
-                    state = STATE_LISTENING;
-                    currentAudioLevel = 0;
-                    if (currentTierIndex > 0) {
-                        registerStepBoostListener();
-                    }
-                    notifyUiIfInteractive();
-                    scheduleNextAlarm(TIER_INTERVAL_SEC[currentTierIndex]);
+                    nextDelaySec = TIER_INTERVAL_SEC[0];
                 }
-            } catch (Exception e) {
-                Log.e(TAG, "Cycle error", e);
-                if (isRunning && !stopRequested) {
-                    state = STATE_LISTENING;
-                    scheduleNextAlarm(TIER_INTERVAL_SEC[currentTierIndex]);
-                }
+            } catch (Throwable t) {
+                Log.e(TAG, "Worker cycle error", t);
+                state = STATE_LISTENING;
+                int safeIdx = Math.max(0, Math.min(currentTierIndex, TIER_INTERVAL_SEC.length - 1));
+                nextDelaySec = TIER_INTERVAL_SEC[safeIdx];
             } finally {
+                // Single guaranteed exit: ALWAYS clear workerBusy and schedule next cycle
                 workerBusy = false;
+                if (isRunning && !stopRequested) {
+                    scheduleNextCycle(nextDelaySec);
+                }
+                notifyUiIfInteractive();
                 releaseActiveWakeLock();
             }
         }, "WatchMemoWorker");
@@ -603,12 +652,10 @@ public class MonitorService extends Service {
         return (int) Math.max(60, Math.min(diffSec, 8 * 3600));
     }
 
-    /** Uses hardware-batched Step Counter (0 triggers when sitting/typing/moving wrist). */
     private void registerStepBoostListener() {
         if (stepListenerRegistered || sensorManager == null || stepCounterSensor == null) return;
         try {
-            baselineSteps = latestSteps; // reset baseline for this backoff period
-            // 10-second hardware FIFO batching on sensor hub -> near-zero power
+            baselineSteps = latestSteps;
             boolean ok = sensorManager.registerListener(
                     stepListener, stepCounterSensor, SensorManager.SENSOR_DELAY_NORMAL, 10_000_000);
             stepListenerRegistered = ok;
@@ -628,16 +675,26 @@ public class MonitorService extends Service {
         stepListenerRegistered = false;
     }
 
-    private void scheduleNextAlarm(int delaySeconds) {
+    private void scheduleNextCycle(int delaySeconds) {
         if (!isRunning || stopRequested) return;
+        // 1. Primary exact in-process timer (works reliably even when ColorOS BmPowerManager blocks wakeup alarms)
+        mainHandler.removeCallbacks(timerRunnable);
+        mainHandler.postDelayed(timerRunnable, delaySeconds * 1000L);
+
+        // 2. Non-wakeup AlarmManager backup (not blocked by BmPowerManager's wakeup-alarm filter; fires on any CPU wake)
         AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
-        if (am == null) return;
-        // Use hardware RTC AlarmClock so neither Android 9-min Doze throttle nor OPPO UDDE sleep blocks wakeups
-        long triggerWallMs = System.currentTimeMillis() + delaySeconds * 1000L;
-        PendingIntent showPi = PendingIntent.getActivity(
-                this, 102, new Intent(this, MainActivity.class), PendingIntent.FLAG_UPDATE_CURRENT);
-        AlarmManager.AlarmClockInfo info = new AlarmManager.AlarmClockInfo(triggerWallMs, showPi);
-        am.setAlarmClock(info, buildAlarmPendingIntent());
+        if (am != null) {
+            PendingIntent op = buildAlarmPendingIntent();
+            long triggerAt = SystemClock.elapsedRealtime() + delaySeconds * 1000L;
+            try {
+                boolean screenOn = (powerManager != null && powerManager.isInteractive());
+                int type = screenOn ? AlarmManager.ELAPSED_REALTIME_WAKEUP : AlarmManager.ELAPSED_REALTIME;
+                am.setExactAndAllowWhileIdle(type, triggerAt, op);
+            } catch (Exception e) {
+                Log.w(TAG, "AlarmManager schedule failed", e);
+            }
+        }
+        Log.i(TAG, "Scheduled next cycle in " + delaySeconds + "s (" + getTierProgressLabel() + ")");
     }
 
     private void cancelScheduledAlarm() {
@@ -690,7 +747,9 @@ public class MonitorService extends Service {
         }
 
         if (charging && !wasCharging && isRunning && state == STATE_LISTENING && currentTierIndex > 0) {
-            boostToTier1AndWake("充电中 · 锁定10s档");
+            boostToTier1AndWake("充电锁 · 10s档");
+        } else if (charging != wasCharging) {
+            notifyUiIfInteractive();
         }
     }
 
@@ -703,6 +762,17 @@ public class MonitorService extends Service {
         } catch (Exception ignored) {
         }
         return -1;
+    }
+
+    private boolean readIsChargingNow() {
+        try {
+            Intent sticky = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (sticky != null) {
+                return sticky.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
     }
 
     public static String formatBatterySummary() {
@@ -724,6 +794,9 @@ public class MonitorService extends Service {
     }
 
     public static String getTierProgressLabel() {
+        if (isChargingNow) {
+            return "充电锁·10s档";
+        }
         int idx = Math.max(0, Math.min(currentTierIndex, TIER_LABELS.length - 1));
         if (idx >= TIER_LABELS.length - 1) {
             return TIER_LABELS[idx] + "(谷底)";

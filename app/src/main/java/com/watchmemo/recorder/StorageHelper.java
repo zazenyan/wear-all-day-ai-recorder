@@ -21,6 +21,7 @@ public final class StorageHelper {
     private static final String KEY_MAC_HOST = "mac_host";
     private static final String KEY_MAC_PORT = "mac_port";
     private static final String KEY_SLEEP_PAUSE_ENABLED = "sleep_pause_enabled";
+    private static final String KEY_MONITOR_ENABLED = "monitor_enabled";
 
     private StorageHelper() {}
 
@@ -149,6 +150,17 @@ public final class StorageHelper {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit()
                 .putBoolean(KEY_SLEEP_PAUSE_ENABLED, enabled)
+                .apply();
+    }
+
+    public static boolean isMonitorEnabled(Context context) {
+        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_MONITOR_ENABLED, false);
+    }
+
+    public static void setMonitorEnabled(Context context, boolean enabled) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_MONITOR_ENABLED, enabled)
                 .apply();
     }
 

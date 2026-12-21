@@ -61,6 +61,10 @@ public class MainActivity extends Activity {
             StorageHelper.saveMacEndpoint(this, host.trim(), port);
             Toast.makeText(this, "已保存Mac地址 " + host.trim(), Toast.LENGTH_SHORT).show();
         }
+        if (intent.getBooleanExtra("auto_start", false)
+                && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            startMonitorService();
+        }
     }
 
     @Override

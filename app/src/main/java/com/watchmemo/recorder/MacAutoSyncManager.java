@@ -21,6 +21,7 @@ import java.io.FileInputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.URL;
 import java.net.URLEncoder;
@@ -30,6 +31,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+
+import org.json.JSONObject;
 
 /**
  * Wi-Fi-only automatic sync to Mac Hub via mDNS (_watchmemo._tcp.) + saved IP fallback.
@@ -244,7 +247,8 @@ public final class MacAutoSyncManager {
                     public void onServiceResolved(NsdServiceInfo info) {
                         InetAddress host = info.getHost();
                         int port = info.getPort();
-                        if (host != null && port > 0) {
+                        // Prefer IPv4 addresses on LAN (ignore link-local IPv6 fe80:: which breaks plain URLs)
+                        if (host instanceof Inet4Address && port > 0) {
                             String ip = host.getHostAddress();
                             if (ip != null && pingHealth(wifiNet, ip, port)) {
                                 found.set(new Endpoint(ip, port));
@@ -326,8 +330,15 @@ public final class MacAutoSyncManager {
             int code = conn.getResponseCode();
             if (code == 200) {
                 try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-                    String resp = br.readLine();
-                    return resp != null && resp.contains("\"ok\":true");
+                    StringBuilder sb = new StringBuilder();
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        sb.append(line);
+                    }
+                    String resp = sb.toString().trim();
+                    if (resp.isEmpty()) return false;
+                    JSONObject obj = new JSONObject(resp);
+                    return obj.optBoolean("ok", false);
                 }
             }
             return false;

@@ -63,9 +63,9 @@
 
 普通录音 App 在智能手表上开后台，因为死抓着 `WakeLock` 和麦克风，往往 5~7 小时就掉完电。本项目采用了 **5 重嵌入式级省电策略**：
 
-1. **四级梯度退避状态机（硬件 RTC 闹钟防 Doze 冻结 + 真休眠释放 `WakeLock`）**
+1. **四级梯度退避状态机（双引擎防 ColorOS `BmPowerManager` 拦截 + 进程重启自恢复）**
    * 每次唤醒只开麦听 **1.5 秒**（参考语言学论文 *Stivers et al., 2009 PNAS* & *Heldner & Edlund, 2010*：人类正常对话换人停顿仅 0.2~0.5 秒，1.5 秒窗口既极省电又不会在对话间隙扑空）；
-   * 休眠间隙**彻底关闭麦克风并释放 `WakeLock`**，由硬件 RTC 级 **`AlarmManager.setAlarmClock()`** 精准拉起（绕过 Android 9 分钟 Doze 限流与双芯深睡冻结）：
+   * 休眠间隙**彻底关闭麦克风并释放 `WakeLock`**，采用 **主线程精准定时器 + 非唤醒 `AlarmManager.ELAPSED_REALTIME` 兜底**，避开 ColorOS Watch 息屏拦截第三方唤醒闹钟导致的断链问题：
      * `L1 · 10 秒档` → 连续 **12 次**（2 分钟）无人声 → 降级 `L2`
      * `L2 · 30 秒档` → 连续 **4 次**（2 分钟）无人声 → 降级 `L3`
      * `L3 · 1 分钟档` → 连续 **5 次**（5 分钟）无人声 → 降级 `L4`
@@ -90,11 +90,11 @@
 
 ### 第一步：手表端安装「声记」APK
 
-1. 前往本仓库 **[Releases 页面](https://github.com/zazenyan/wear-all-day-ai-recorder/releases/latest)** 下载通用安装包 `watch-memo-v0.2.1.apk`（也可按下方说明自行编译）。
+1. 前往本仓库 **[Releases 页面](https://github.com/zazenyan/wear-all-day-ai-recorder/releases/latest)** 下载通用安装包 `watch-memo-v0.2.2.apk`（也可按下方说明自行编译）。
 2. 手表开启开发者选项与 USB / 无线 ADB 调试后，在电脑执行：
    ```bash
    # 安装 APK
-   adb install -r watch-memo-v0.2.1.apk
+   adb install -r watch-memo-v0.2.2.apk
 
    # 授予麦克风与计步器权限 & 加入电池优化白名单（防止系统杀后台）
    adb shell pm grant com.watchmemo.recorder android.permission.RECORD_AUDIO
@@ -138,7 +138,7 @@ bash mac-hub/install.sh
 
 ```bash
 bash build.sh
-# 生成产物：build/apk/watch-memo-v0.2.1.apk
+# 生成产物：build/apk/watch-memo-v0.2.2.apk
 ```
 
 ---

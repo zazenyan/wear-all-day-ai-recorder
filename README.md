@@ -90,11 +90,11 @@
 
 ### 第一步：手表端安装「声记」APK
 
-1. 前往本仓库 **[Releases 页面](https://github.com/zazenyan/wear-all-day-ai-recorder/releases/latest)** 下载通用安装包 `watch-memo-v0.2.2.apk`（也可按下方说明自行编译）。
+1. 前往本仓库 **[Releases 页面](https://github.com/zazenyan/wear-all-day-ai-recorder/releases/latest)** 下载通用安装包 `watch-memo-v0.2.3.apk`（也可按下方说明自行编译）。
 2. 手表开启开发者选项与 USB / 无线 ADB 调试后，在电脑执行：
    ```bash
    # 安装 APK
-   adb install -r watch-memo-v0.2.2.apk
+   adb install -r watch-memo-v0.2.3.apk
 
    # 授予麦克风与计步器权限 & 加入电池优化白名单（防止系统杀后台）
    adb shell pm grant com.watchmemo.recorder android.permission.RECORD_AUDIO
@@ -140,7 +140,7 @@ bash mac-hub/install.sh
 
 ```bash
 bash build.sh
-# 生成产物：build/apk/watch-memo-v0.2.2.apk
+# 生成产物：build/apk/watch-memo-v0.2.3.apk
 ```
 
 ---
@@ -160,7 +160,7 @@ bash build.sh
 │   │   ├── MacAutoSyncManager.java     # 仅 Wi-Fi mDNS 自动同步 & 10天未同步提醒
 │   │   ├── AlarmReceiver.java          # AlarmManager 精准唤醒接收器
 │   │   └── StorageHelper.java          # 本地存储与同步状态管理
-│   └── res/mipmap-xxhdpi/              # 圆形麦克风应用图标
+│   └── res/mipmap-xxhdpi/              # 极简绿线耳朵圆形应用图标
 ├── mac-hub/
 │   ├── receiver.py                     # Mac 局域网接收端 + mDNS 广播 + 自动拉起 Agent
 │   ├── queue_gate.sh                   # 本地零消耗队列门控脚本（15秒防抖 + 防重入锁，无录音不建空对话）

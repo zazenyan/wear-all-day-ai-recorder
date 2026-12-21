@@ -90,9 +90,9 @@ apksigner sign \
   --ks-pass pass:android \
   --key-pass pass:android \
   --ks-key-alias androiddebugkey \
-  --out "$APK_DIR/watch-memo-v0.2.2.apk" \
+  --out "$APK_DIR/watch-memo-v0.2.3.apk" \
   "$APK_DIR/aligned.apk"
 
-apksigner verify "$APK_DIR/watch-memo-v0.2.2.apk"
-ls -lh "$APK_DIR/watch-memo-v0.2.2.apk"
-echo "==> Build succeeded: $APK_DIR/watch-memo-v0.2.2.apk"
+apksigner verify "$APK_DIR/watch-memo-v0.2.3.apk"
+ls -lh "$APK_DIR/watch-memo-v0.2.3.apk"
+echo "==> Build succeeded: $APK_DIR/watch-memo-v0.2.3.apk"

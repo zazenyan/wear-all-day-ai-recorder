@@ -6,9 +6,9 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BASE_DIR="$HOME/WatchVoiceMemo"
 PLIST_DST="$HOME/Library/LaunchAgents/com.watchmemo.machub.plist"
 
-mkdir -p "$BASE_DIR/bin" "$BASE_DIR/audio" "$BASE_DIR/queue" "$BASE_DIR/processed" "$BASE_DIR/logs" "$HOME/Library/LaunchAgents"
-cp "$SCRIPT_DIR/receiver.py" "$SCRIPT_DIR/list_queue.py" "$SCRIPT_DIR/mark_done.py" "$BASE_DIR/bin/"
-chmod +x "$BASE_DIR/bin/"*.py
+mkdir -p "$BASE_DIR/bin" "$BASE_DIR/audio" "$BASE_DIR/merged" "$BASE_DIR/queue" "$BASE_DIR/processed" "$BASE_DIR/logs" "$HOME/Library/LaunchAgents"
+cp "$SCRIPT_DIR/receiver.py" "$SCRIPT_DIR/list_queue.py" "$SCRIPT_DIR/merge_audio.py" "$SCRIPT_DIR/mark_done.py" "$SCRIPT_DIR/queue_gate.sh" "$BASE_DIR/bin/"
+chmod +x "$BASE_DIR/bin/"*.py "$BASE_DIR/bin/"*.sh
 
 cat > "$PLIST_DST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

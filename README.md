@@ -50,10 +50,10 @@
   ├── 1. 永久备份原始 .mp4 至 ~/WatchVoiceMemo/audio/（与手表双重备份）
   ├── 2. 自动转轻量 .mp3 放入待处理队列 ~/WatchVoiceMemo/queue/
   ├── 3. 若 Antigravity 未运行，后台静默自启动（open -ga Antigravity）
-  └── 4. Antigravity 定时自动化（每 5 分钟）接管处理：
-          ├── 直接调用多模态 AI 听写音频（准确率远高于本地轻量模型，支持区分说话人）
-          ├── 自动起简洁中文标题（如 2026-12-19_1430_讨论产品架构.md）
-          ├── 每条录音单独新建一篇 Obsidian Markdown 笔记（含摘要、要点、待办、逐字稿）
+  └── 4. Antigravity 事件门控即时触发（queue_gate.sh，有新录音约 1 分钟内自动触发，无录音零空转）：
+          ├── 先通听全部新同步片段，综合时间间隔与语义判断是否为同一场连续对话
+          ├── 同一场对话被停顿切分为多段时，自动用 ffmpeg 无损合并为 1 份完整 .mp4（原始分片仍保留）
+          ├── 按“一场对话 = 一篇笔记”自动起中文标题，写入 Obsidian（含摘要、要点、待办、脉络/转写）
           └── iCloud 自动同步到 iPhone / iPad Obsidian + 可选 Bark 通知手机
 ```
 
@@ -124,9 +124,11 @@ bash mac-hub/install.sh
 
 > *(可选)* 如果希望每篇笔记生成后顺手推送一条提醒到 iPhone，可把你的 [Bark](https://github.com/Finb/Bark) 地址写入 `~/WatchVoiceMemo/bark_url.txt`。
 
-### 第三步：配置 AI Agent 自动转文字总结写入 Obsidian
+### 第三步：配置 AI Agent 即时触发转文字 & 连续对话合并写入 Obsidian
 
-本仓库在 [`mac-hub/antigravity-automation.example.json`](mac-hub/antigravity-automation.example.json) 提供了开箱即用的 **Antigravity 定时自动化模板**（每 5 分钟自动检查队列 → 直接调用多模态模型听写音频 → 起名并生成独立 `.md` 笔记到 Obsidian 文件夹 → 调用 `mark_done.py` 标记完成）。
+本仓库在 [`mac-hub/antigravity-automation.example.json`](mac-hub/antigravity-automation.example.json) 提供了开箱即用的 **Antigravity 事件门控自动化模板**：
+* 通过 `queue_gate.sh` 做本地零消耗门控（队列为空时直接静默退出，绝不创建“暂无新录音”的空对话；收到手表新录音并防抖 15 秒等待多段批量传完后，约 1 分钟内自动拉起 Agent）；
+* **连续对话智能合并**：先通听本批次全部音频，若一次通话/聊天因停顿被录成 2~3 个文件，先调用 `merge_audio.py` 无损拼接为 1 份 `.mp4`（存档在 `~/WatchVoiceMemo/merged/`），再按**实际对话内容**合并写成 1 篇连贯的 Obsidian `.md` 笔记，最后调用 `mark_done.py` 标记完成并发送可选 Bark 提醒。
 
 * 你也可以轻松把 `~/WatchVoiceMemo/queue/` 对接到 **Codex CLI**、**Whisper / FunASR** 或你自己的任意 LLM 工作流！
 
@@ -161,11 +163,13 @@ bash build.sh
 │   └── res/mipmap-xxhdpi/              # 圆形麦克风应用图标
 ├── mac-hub/
 │   ├── receiver.py                     # Mac 局域网接收端 + mDNS 广播 + 自动拉起 Agent
-│   ├── list_queue.py                   # 队列查询脚本
-│   ├── mark_done.py                    # 标记完成 + 可选 Bark 通知
+│   ├── queue_gate.sh                   # 本地零消耗队列门控脚本（15秒防抖 + 防重入锁，无录音不建空对话）
+│   ├── list_queue.py                   # 队列查询脚本（含时间排序与相邻间隔计算）
+│   ├── merge_audio.py                  # 连续对话无损拼接为单份 .mp4（ffmpeg concat）
+│   ├── mark_done.py                    # 批量标记完成 + 可选 Bark 通知
 │   ├── install.sh                      # macOS launchd 一键安装脚本
 │   ├── com.watchmemo.machub.plist      # launchd 服务配置模板
-│   └── antigravity-automation.example.json  # Antigravity 定时转笔记配置模板
+│   └── antigravity-automation.example.json  # Antigravity 事件门控转笔记配置模板
 ├── docs/icon.png                       # 应用图标预览
 ├── MakeIcon.java                       # 纯 Java 图标生成脚本
 ├── build.sh                            # 无 Gradle 极速编译脚本

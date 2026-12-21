@@ -1,18 +1,20 @@
 {
   "builtin": "schedule",
   "args": [
-    "CRON_TZ=Asia/Shanghai */5 * * * *",
+    "CRON_TZ=Asia/Shanghai * * * * *",
+    "/Users/YOUR_USERNAME/WatchVoiceMemo/bin/queue_gate.sh",
     "agentapi",
     "new-conversation",
     "--",
-    "检查智能手表同步到 Mac 的待处理录音队列，并把每条新录音转写、总结为独立的 Obsidian 笔记：\n1. 运行命令 `python3 /Users/YOUR_USERNAME/WatchVoiceMemo/bin/list_queue.py` 获取待处理列表。如果 `count` 为 0，直接回复“暂无新录音”并结束。\n2. 对列表中的每一条录音：\n   a) 使用 `read_file` 直接读取 `audio_for_agent` 路径对应的 `.mp3` 音频文件，精准听写全部语音内容（多人对话时区分说话人A/说话人B）。\n   b) 根据内容起一个简洁、具体的中文标题（4-14个字，不含非法文件名字符）。\n   c) 在 `/Users/YOUR_USERNAME/Library/Mobile Documents/iCloud~md~obsidian/Documents/日常录音/`（可改为你的 Obsidian 库路径）下单独新建一篇 Markdown 笔记，文件名格式为 `YYYY-MM-DD_HHMM_<简短中文标题>.md`。\n   d) 笔记包含 YAML Frontmatter、一句话总结、核心要点、待办事项（如有）以及完整转写记录，末尾附上原始 `.mp4` 备份路径。\n   e) 运行 `python3 /Users/YOUR_USERNAME/WatchVoiceMemo/bin/mark_done.py <stem> \"<笔记文件名>\" \"<30字以内总结>\"` 标记处理完成。"
+    "检测到智能手表有新录音同步到 Mac，请按「连续对话智能合并」规则完成转文字与 Obsidian 笔记归档：\n1. 先运行命令 `python3 /Users/YOUR_USERNAME/WatchVoiceMemo/bin/list_queue.py` 获取按时间升序排列的所有待处理录音（含 `recorded_at`、`end_at`、`duration_sec`、`gap_from_prev_sec` 与 `audio_for_agent`）。若 `count` 为 0，直接结束。\n2. 在写任何笔记之前，先用 `read_file` 依次听完队列中每一条 `audio_for_agent`（`.mp3`）音频，记录每段的真实对话内容、说话人与话题。\n3. 【关键：按内容合并连续对话，而非按文件数拆笔记】综合时间间隔（`gap_from_prev_sec`）与语音内容语义判断相邻片段是否属于同一场对话/通话/聚餐/会议：\n   - 若相邻 2 段及以上属于同一场连续对话（例如中途停顿断成多段）：\n     a) 先运行 `python3 /Users/YOUR_USERNAME/WatchVoiceMemo/bin/merge_audio.py <merged_stem> <stem1> <stem2> [...]` 将它们无损拼接成 1 份完整 `.mp4`（`<merged_stem>` 建议为 `<第一段日期时间>_merged_<总秒数>s`），原始分片继续保留双备份。\n     b) 只生成 **1 篇** 统一的 Obsidian 笔记，将整场对话连贯整合进同一篇笔记中（Frontmatter 列出合并后的 `audio_file` 及 `raw_clips` 列表）。\n   - 若某段录音本身就是独立的一次对话或独白，则单独生成 1 篇笔记。\n4. 每篇笔记保存到 `/Users/YOUR_USERNAME/Library/Mobile Documents/iCloud~md~obsidian/Documents/日常录音/`（可改为你的 Obsidian 库路径），文件名格式 `YYYY-MM-DD_HHMM_<4到14字中文标题>.md`（时间取该场对话开始时间），包含 YAML Frontmatter、一句话总结、核心要点、待办/备忘（如有）及完整连贯的对话整理/转写。\n5. 每写完一篇笔记，运行 `python3 /Users/YOUR_USERNAME/WatchVoiceMemo/bin/mark_done.py \"<笔记文件名>\" \"<30字以内总结>\" <stem1> [stem2 ...]` 一次性标记该组全部原始片段已完成并发送推送通知。\n6. 全部处理完成后简洁汇报：共收到几段原始录音、合并为几场对话，以及生成的笔记文件名列表。"
   ],
   "restart_policy": "always",
-  "display_name": "手表日常录音转笔记",
-  "description": "每 5 分钟检查 ~/WatchVoiceMemo/queue/ 中的新手表录音，用 Antigravity 多模态直接听写并总结，每条录音单独新建一篇 Obsidian Markdown 笔记。",
+  "display_name": "手表日常录音即时转笔记",
+  "description": "事件门控即时触发：手表连 Wi-Fi 同步新录音到 Mac 后（防抖 15 秒等待多段批量传完），仅在队列非空时零空转自动拉起 Antigravity，先按内容智能合并同一场连续对话为单份音频与单篇 Obsidian 笔记；无新录音时静默退出，不产生任何空对话。",
   "agent_permissions": {
     "access_grants": [
       "command(python3 /Users/YOUR_USERNAME/WatchVoiceMemo/bin/list_queue.py)",
+      "command(python3 /Users/YOUR_USERNAME/WatchVoiceMemo/bin/merge_audio.py)",
       "command(python3 /Users/YOUR_USERNAME/WatchVoiceMemo/bin/mark_done.py)",
       "read_file(/Users/YOUR_USERNAME/WatchVoiceMemo)",
       "read_file(/Users/YOUR_USERNAME/Library/Mobile Documents/iCloud~md~obsidian/Documents/日常录音)",
